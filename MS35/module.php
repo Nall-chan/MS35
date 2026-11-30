@@ -7,7 +7,7 @@ declare(strict_types=1);
  *
  * @package       MS35
  * @file          module.php
- * @author        Michael Tröger <micha@nall-chan.net>
+ * @author        Michael Tröger <nall4chan@gmail.com>
  * @copyright     2025 Michael Tröger
  * @license       https://creativecommons.org/licenses/by-nc-sa/4.0/ CC BY-NC-SA 4.0
  * @version       2.22
@@ -27,6 +27,7 @@ eval('declare(strict_types=1);namespace MS35 {?>' . file_get_contents(__DIR__ . 
  * @property bool $Connected Aktuell verbunden
  * @property bool $SetReplyEvent Daten empfangen
  * @property int $ParentID Aktueller IO-Parent
+ * @property float $BusyUntil Zeitpunkt (microtime), bis zu dem der Controller nach einem Programmbefehl keine Befehle annimmt
  * @method void UnregisterProfile(string $Name)
  * @method bool lock(string $ident)
  * @method void unlock(string $ident)
@@ -48,6 +49,42 @@ class MS35 extends IPSModuleStrict
     private const PRESENTATION = 'PRESENTATION';
 
     /**
+     * Statuscode: Controller konnte nicht initialisiert werden.
+     */
+    private const StatusInitFailed = IS_EBASE + 1;
+
+    /**
+     * Höchste Geschwindigkeitsstufe (Verlangsamung 1/128).
+     */
+    private const MaxSpeed = 7;
+
+    /**
+     * Programme ohne einstellbare Geschwindigkeit (Gewitter, Kaminfeuer).
+     */
+    private const ProgramsWithoutSpeed = [4, 5];
+
+    /**
+     * Anzahl der Sync-Bytes beim Verbindungsaufbau.
+     */
+    private const SyncRetries = 12;
+
+    /**
+     * Pause in Sekunden nach einem Programmbefehl (0x0A), bevor der nächste Befehl gesendet wird.
+     * Ohne Pause verliert der Controller die Synchronisation (live beobachtet, Wert aus der ursprünglichen Protokollanalyse).
+     */
+    private const ProgramCommandDelay = 0.4;
+
+    /**
+     * ModuleID des Symcon SerialPort.
+     */
+    private const SerialPortModuleID = '{6DC3D946-0D31-450F-A8C6-C42DB8D7D4F1}';
+
+    /**
+     * Attribut: Zuletzt gesetzte Farbe (ungleich 0), wird beim Einschalten wieder gesetzt.
+     */
+    private const AttributeLastColor = 'LastColor';
+
+    /**
      * Create
      *
      * @return void
@@ -55,10 +92,13 @@ class MS35 extends IPSModuleStrict
     public function Create(): void
     {
         parent::Create();
+        $this->RegisterAttributeInteger(self::AttributeLastColor, 0xFFFFFF);
         $this->Buffer = '';
         $this->InitRun = false;
         $this->Connected = false;
         $this->SetReplyEvent = false;
+        $this->BusyUntil = 0.0;
+        $this->ParentID = 0;
     }
 
     /**
@@ -71,6 +111,13 @@ class MS35 extends IPSModuleStrict
         $this->RegisterMessage(0, IPS_KERNELSTARTED);
         $this->RegisterMessage($this->InstanceID, FM_CONNECT);
         $this->RegisterMessage($this->InstanceID, FM_DISCONNECT);
+
+        // ParentID wird nicht zurückgesetzt, RegisterParent braucht den alten Wert zum Abmelden der Nachrichten.
+        $this->Buffer = '';
+        $this->InitRun = false;
+        $this->Connected = false;
+        $this->SetReplyEvent = false;
+        $this->BusyUntil = 0.0;
 
         parent::ApplyChanges();
 
@@ -326,11 +373,7 @@ class MS35 extends IPSModuleStrict
         $this->RegisterParent();
 
         // Wenn Parent aktiv, dann Anmeldung an der Hardware bzw. Datenabgleich starten
-        if ($this->HasActiveParent()) {
-            $this->IOChangeState(IS_ACTIVE);
-        } else {
-            $this->SetStatus(IS_INACTIVE);
-        }
+        $this->IOChangeState($this->HasActiveParent() ? IS_ACTIVE : IS_INACTIVE);
     }
 
     /**
@@ -354,20 +397,23 @@ class MS35 extends IPSModuleStrict
     /**
      * GetConfigurationForParent
      *
+     * Liefert die Einstellungen für einen SerialPort (38400 Baud, 8N1).
+     * Andere IOs werden nicht verändert.
+     *
      * @return string
      */
     public function GetConfigurationForParent(): string
     {
-        $ParentInstance = IPS_GetInstance($this->ParentID);
-        if ($ParentInstance['ModuleInfo']['ModuleID'] == '{6DC3D946-0D31-450F-A8C6-C42DB8D7D4F1}') {
-            $Config['StopBits'] = '1';
-            $Config['BaudRate'] = '38400';
-            $Config['Parity'] = 'None';
-            $Config['DataBits'] = '8';
-            return json_encode($Config);
-        } else { // Kein SerialPort
-            return json_encode([]);
+        $ParentID = IPS_GetInstance($this->InstanceID)['ConnectionID'];
+        if (($ParentID > 0) && (IPS_GetInstance($ParentID)['ModuleInfo']['ModuleID'] == self::SerialPortModuleID)) {
+            return json_encode([
+                'StopBits' => '1',
+                'BaudRate' => '38400',
+                'Parity'   => 'None',
+                'DataBits' => '8'
+            ]);
         }
+        return '{}';
     }
 
     //################# PUBLIC
@@ -375,6 +421,8 @@ class MS35 extends IPSModuleStrict
     /**
      * IPS-Instanz Funktion MS35_SendSwitch.
      * Schaltet den Controller ein oder aus.
+     * Aus: Setzt die Farbe auf 0, Geschwindigkeit und Helligkeit auf normal. Die zuletzt gesetzte Farbe bleibt gespeichert.
+     * Ein: Setzt die zuletzt gesetzte Farbe (weiß, wenn noch keine bekannt ist). Ist der Controller bereits eingeschaltet, wird nichts gesendet.
      *
      * @param bool $State true für ein, false für aus.
      *
@@ -382,37 +430,31 @@ class MS35 extends IPSModuleStrict
      */
     public function SendSwitch(bool $State): bool
     {
-        if ($State) { //Einschalten
-            if (!$this->Connected) {
-                try {
+        try {
+            if ($State) {
+                if ($this->Connected && $this->GetValue('STATE')) {
+                    return true;
+                }
+                if (!$this->Connected) {
                     $this->DoInit();
-                } catch (Exception $exc) {
-                    trigger_error($exc->getMessage(), $exc->getCode());
-                    return false;
                 }
-            }
-            $this->SetValue('STATE', true);
-            return true;
-        } else { //Ausschalten
-            $data = chr(01) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);  // farbe weg
-            if ($this->SendCommand($data)) {
-                $this->SetValue('STATE', false);
-                $this->SetValue('Color', 0);
-                $this->SetValue('Play', 3);
-                $data = chr(0x0B) . chr(01) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);
-                if ($this->SendCommand($data)) {
-                    $this->SetValue('Speed', 0);
-                }
-                $data = chr(0x0C) . chr(01) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);
-                if ($this->SendCommand($data)) {
-                    $this->SetValue('Brightness', 1);
-                }
-                $data = chr(0x01) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);
-                $this->SendCommand($data);
+                $this->SendColor($this->ReadAttributeInteger(self::AttributeLastColor));
                 return true;
             }
+            $this->SendCommand(chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00)); // Farbe aus
+            $this->SetValue('STATE', false);
+            $this->SetValue('Color', 0);
+            $this->SetValue('Play', 3);
+            $this->SendCommand(chr(0x0B) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00)); // Geschwindigkeit normal
+            $this->SetValue('Speed', 0);
+            $this->SendCommand(chr(0x0C) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00)); // Helligkeit normal
+            $this->SetValue('Brightness', 1);
+            // Farbe erneut aus, wie in der ursprünglichen Protokollanalyse (Wirkung ohne Sichtprüfung nicht belegt, daher beibehalten).
+            $this->SendCommand(chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+            return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
@@ -428,18 +470,15 @@ class MS35 extends IPSModuleStrict
     public function SetRGB(int $Red, int $Green, int $Blue): bool
     {
         if (($Red < 0) || ($Red > 255) || ($Green < 0) || ($Green > 255) || ($Blue < 0) || ($Blue > 255)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-        $Data = chr(01) . chr(00) . chr($Red) . chr($Green) . chr($Blue) . chr(00) . chr(00);
-        $Color = ($Red << 16) + ($Green << 8) + $Blue;
-        if ($this->SendCommand($Data)) {
-            $this->SetValue('Color', $Color);
-            $this->SetValue('STATE', true);
-            $this->SetValue('Play', 3);
+        try {
+            $this->SendColor(($Red << 16) + ($Green << 8) + $Blue);
             return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
@@ -450,13 +489,14 @@ class MS35 extends IPSModuleStrict
      */
     public function Play(): bool
     {
-        $Data = chr(0x0A) . chr(0x07) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Play'
-        if ($this->SendCommand($Data)) {
+        try {
+            $this->SendCommand(chr(0x0A) . chr(0x07) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00)); //'Play'
             $this->SetValue('STATE', true);
             $this->SetValue('Play', 1);
             return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
@@ -467,34 +507,30 @@ class MS35 extends IPSModuleStrict
      */
     public function Pause(): bool
     {
-        $Data = chr(0x0A) . chr(0x06) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Pause'
-        if ($this->SendCommand($Data)) {
+        try {
+            $this->SendCommand(chr(0x0A) . chr(0x06) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00)); //'Pause'
             $this->SetValue('STATE', true);
             $this->SetValue('Play', 2);
             return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
      * IPS-Instanz Funktion MS35_Stop.
-     * Stopt die Wiedergabe des aktiven Programmes.
+     * Stoppt die Wiedergabe des aktiven Programmes und setzt wieder die zuletzt eingestellte Farbe.
      *
      * @return bool True wenn Befehl erfolgreich ausgeführt wurde, sonst false.
      */
     public function Stop(): bool
     {
-        $Color = GetValueInteger($this->GetIDForIdent('Color'));
-        $Red = ($Color & 0x00ff0000) >> 16;
-        $Green = ($Color & 0x0000ff00) >> 8;
-        $Blue = $Color & 0x000000ff;
-        $Data = chr(01) . chr(00) . chr($Red) . chr($Green) . chr($Blue) . chr(00) . chr(00);
-        if ($this->SendCommand($Data)) {
-            $this->SetValue('STATE', true);
-            $this->SetValue('Play', 3); //stop
+        try {
+            $this->SendColor($this->GetValue('Color'));
             return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
@@ -508,86 +544,63 @@ class MS35 extends IPSModuleStrict
     public function RunProgram(int $Programm): bool
     {
         if (($Programm < 1) || ($Programm > 9)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-
-        $data = [];
-        $data[0] = chr(0x0A) . chr(0x01) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Color3'
-        $data[1] = chr(0x0A) . chr(0x01) . chr(0x02) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Color2'
-        $data[2] = chr(0x0A) . chr(0x01) . chr(0x03) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Color1'
-        $data[3] = chr(0x0A) . chr(0x01) . chr(0x04) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Gewitter'    ohne Speed
-        $data[4] = chr(0x0A) . chr(0x01) . chr(0x05) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Fire'        ohne Speed
-        $data[5] = chr(0x0A) . chr(0x01) . chr(0x06) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Sunrise'
-        $data[6] = chr(0x0A) . chr(0x01) . chr(0x07) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'Flash'
-        $data[7] = chr(0x0A) . chr(0x01) . chr(0x08) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'User1'
-        $data[8] = chr(0x0A) . chr(0x01) . chr(0x09) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00); //'User2'
-        if ($this->SendCommand($data[$Programm - 1])) {
-            $ret = true;
+        try {
+            // Programm 1-9 entspricht dem Parameter 0x01-0x09
+            $this->SendCommand(chr(0x0A) . chr(0x01) . chr($Programm) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
             $this->SetValue('STATE', true);
             $this->SetValue('Program', $Programm);
-            $this->SetValue('Play', 1); //play
-            $wait = true;
-            if (($Programm == 4) || ($Programm == 5)) {
+            $this->SetValue('Play', 1);
+            if (in_array($Programm, self::ProgramsWithoutSpeed)) {
                 $this->SetValue('Speed', 0);
             } else {
-                $Speed = GetValueInteger($this->GetIDForIdent('Speed'));
-                if (($Speed < 0) || ($Speed > 8)) {
+                $Speed = $this->GetValue('Speed');
+                if (($Speed < 0) || ($Speed > self::MaxSpeed)) {
                     $this->SetValue('Speed', 0);
-                } else {
-                    if ($Speed != 0) {
-                        $send = chr(0x0B) . chr(intval(pow(2, $Speed))) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00);
-                        IPS_Sleep(400);
-                        $wait = false;
-                        if ($this->SendCommand($send) === false) {
-                            $ret = false;
-                        }
-                    }
+                } elseif ($Speed != 0) {
+                    $this->SendCommand(chr(0x0B) . chr(2 ** $Speed) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
                 }
             }
-            $Brightness = GetValueInteger($this->GetIDForIdent('Brightness'));
+            $Brightness = $this->GetValue('Brightness');
             if (($Brightness < 1) || ($Brightness > 3)) {
                 $this->SetValue('Brightness', 1);
-            } else {
-                if ($Brightness != 1) {
-                    $send = chr(0x0C) . chr($Brightness) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00);
-                    if ($wait) {
-                        IPS_Sleep(400);
-                    }
-                    if ($this->SendCommand($send) === false) {
-                        $ret = false;
-                    }
-                }
+            } elseif ($Brightness != 1) {
+                $this->SendCommand(chr(0x0C) . chr($Brightness) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
             }
-            return $ret;
-        } else {
-            return false;
+            return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
     }
 
     /**
      * IPS-Instanz Funktion MS35_SetSpeed.
-     * Setzt die Geschwindigkeit der Wiedergabe des aktiven Programmes.
+     * Setzt die Geschwindigkeit der Wiedergabe von Programmen.
+     * Bei den Programmen Gewitter (4) und Kaminfeuer (5) wird die Geschwindigkeit nur gespeichert und beim Start eines anderen Programmes übertragen.
      *
-     * @param int $Speed Die Geschwindigkeit von 0-8 einer Verlangsamung mit den Faktoren 1,2,4,8,16,32,64,128 entspricht.
+     * @param int $Speed Die Geschwindigkeit von 0-7, entspricht einer Verlangsamung mit den Faktoren 1,2,4,8,16,32,64,128.
      *
      * @return bool True wenn Befehl erfolgreich ausgeführt wurde, sonst false.
      */
     public function SetSpeed(int $Speed): bool
     {
-        if (($Speed < 0) || ($Speed > 8)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+        if (($Speed < 0) || ($Speed > self::MaxSpeed)) {
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-        $Program = GetValueInteger($this->GetIDForIdent('Program'));
-        if (($Program != 4) && ($Program != 5)) {
-            $data = chr(0x0B) . chr(intval(pow(2, $Speed))) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);
-            if ($this->SendCommand($data)) {
-                $this->SetValue('Speed', $Speed);
-                return true;
-            }
+        if (in_array($this->GetValue('Program'), self::ProgramsWithoutSpeed)) {
+            $this->SetValue('Speed', $Speed);
+            return true;
         }
-        return false;
+        try {
+            $this->SendCommand(chr(0x0B) . chr(2 ** $Speed) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+            $this->SetValue('Speed', $Speed);
+            return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
+        }
     }
 
     /**
@@ -601,20 +614,21 @@ class MS35 extends IPSModuleStrict
     public function SetBrightness(int $Level): bool
     {
         if (($Level < 1) || ($Level > 3)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-        $data = chr(0x0C) . chr($Level) . chr(00) . chr(00) . chr(00) . chr(00) . chr(00);
-        if ($this->SendCommand($data)) {
+        try {
+            $this->SendCommand(chr(0x0C) . chr($Level) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
             $this->SetValue('Brightness', $Level);
             return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     /**
      * IPS-Instanz Funktion MS35_SetProgram.
-     * Speicher ein Programm im Controller.
+     * Speichert ein Programm im Controller.
      *
      * @param int    $Programm Zu beschreibendes Programm (8 oder 9).
      * @param string $Data     JSON-String mit dem Programm.
@@ -624,51 +638,27 @@ class MS35 extends IPSModuleStrict
     public function SetProgram(int $Programm, string $Data): bool
     {
         if (($Programm < 8) || ($Programm > 9)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-
-        $PrgData = json_decode($Data);
-        if ($PrgData == null) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
+        // Alle Schritte vor dem Senden prüfen, damit kein halb geschriebenes Programm im Controller bleibt.
+        $Slots = $this->ParseProgramData($Data);
+        if ($Slots === false) {
+            echo $this->Translate('Invalid parameter') . PHP_EOL;
             return false;
         }
-
-        if ($Programm == 8) {
-            $Programm = 2;
-        }
-        if ($Programm == 9) {
-            $Programm = 4;
-        }
-
-        $i = count($PrgData);
-        if (($i < 1) || ($i > 51)) {
-            trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
-            return false;
-        }
-
-        if ($this->SendCommand(chr($Programm) . chr($i) . chr(0) . chr(0) . chr(0) . chr(0) . chr(0))) {
-            $ret = true;
-            $Programm++;
-
-            foreach ($PrgData as $i => $Slot) {
-                $Red = $Slot->R;
-                $Green = $Slot->G;
-                $Blue = $Slot->B;
-                $Fade = $Slot->F;
-                $Hold = $Slot->H;
-                if (($Red < 0) || ($Red > 255) || ($Green < 0) || ($Green > 255) || ($Blue < 0) || ($Blue > 255) || ($Fade < 0) || ($Fade > 255) || ($Hold < 0) || ($Hold > 255)) {
-                    trigger_error($this->Translate('Invalid parameter'), E_USER_NOTICE);
-                    $ret = false;
-                    continue;
-                }
-                if ($this->SendCommand(chr($Programm) . chr($i + 1) . chr($Red) . chr($Green) . chr($Blue) . chr($Fade) . chr($Hold)) === false) {
-                    $ret = false;
-                }
+        // Programm 8 wird über Adresse 2/3, Programm 9 über Adresse 4/5 geschrieben (Länge / Schritte).
+        $Address = ($Programm == 8) ? 2 : 4;
+        try {
+            $this->SendCommand(chr($Address) . chr(count($Slots)) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+            $Address++;
+            foreach ($Slots as $Index => $Slot) {
+                $this->SendCommand(chr($Address) . chr($Index + 1) . chr($Slot['R']) . chr($Slot['G']) . chr($Slot['B']) . chr($Slot['F']) . chr($Slot['H']));
             }
-            return $ret;
+            return true;
+        } catch (Exception $exc) {
+            return $this->ReportError($exc);
         }
-        return false;
     }
 
     //################# ActionHandler
@@ -687,20 +677,17 @@ class MS35 extends IPSModuleStrict
         }
         switch ($Ident) {
             case 'STATE':
-                $this->SendSwitch($Value); //SendInit();
+                $this->SendSwitch((bool) $Value);
                 break;
             case 'Color':
-                $r = ($Value & 0x00ff0000) >> 16;
-                $g = ($Value & 0x0000ff00) >> 8;
-                $b = $Value & 0x000000ff;
-                $this->SetRGB($r, $g, $b);
-
+                $Value = (int) $Value;
+                $this->SetRGB(($Value & 0x00ff0000) >> 16, ($Value & 0x0000ff00) >> 8, $Value & 0x000000ff);
                 break;
             case 'Program':
-                $this->RunProgram($Value);
+                $this->RunProgram((int) $Value);
                 break;
             case 'Play':
-                switch ($Value) {
+                switch ((int) $Value) {
                     case 1:
                         $this->Play();
                         break;
@@ -711,18 +698,18 @@ class MS35 extends IPSModuleStrict
                         $this->Stop();
                         break;
                     default:
-                        trigger_error($this->Translate('Invalid value'), E_USER_NOTICE);
+                        echo $this->Translate('Invalid value') . PHP_EOL;
                         break;
                 }
                 break;
             case 'Speed':
-                $this->SetSpeed($Value);
+                $this->SetSpeed((int) $Value);
                 break;
             case 'Brightness':
-                $this->SetBrightness($Value);
+                $this->SetBrightness((int) $Value);
                 break;
             default:
-                trigger_error($this->Translate('Invalid ident'), E_USER_NOTICE);
+                echo $this->Translate('Invalid ident') . PHP_EOL;
                 break;
         }
     }
@@ -738,9 +725,10 @@ class MS35 extends IPSModuleStrict
     public function ReceiveData(string $JSONString): string
     {
         $data = json_decode($JSONString);
-
+        $Data = hex2bin($data->Buffer);
+        $this->SendDebug('Receive', $Data, 1);
         // Stream zusammenfügen
-        $this->Buffer .= hex2bin($data->Buffer);
+        $this->Buffer .= $Data;
         // Empfangs Event setzen
         $this->SetReplyEvent = true;
         return '';
@@ -756,42 +744,35 @@ class MS35 extends IPSModuleStrict
     protected function KernelReady(): void
     {
         $this->RegisterParent();
-        if ($this->HasActiveParent()) {
-            $this->IOChangeState(IS_ACTIVE);
-        } else {
-            $this->IOChangeState(IS_INACTIVE);
-        }
+        $this->IOChangeState($this->HasActiveParent() ? IS_ACTIVE : IS_INACTIVE);
     }
 
     /**
      * RegisterParent
+     *
+     * Ermittelt den Parent und zeigt dessen Schnittstelle in der Zusammenfassung an.
      *
      * @return void
      */
     protected function RegisterParent(): void
     {
         $IOId = $this->IORegisterParent();
-        // Anzeige Port in der INFO Spalte
-        if ($IOId > 0) {
-            $ParentInstance = IPS_GetInstance($IOId);
-            if ($ParentInstance['ModuleInfo']['ModuleID'] == '{6DC3D946-0D31-450F-A8C6-C42DB8D7D4F1}') {
-                $this->SetSummary(IPS_GetProperty($IOId, 'Port'));
-            } else {
-                $config = json_decode(IPS_GetConfiguration($IOId), true);
-                if (array_key_exists('Port', $config)) {
-                    $this->SetSummary($config['Port']);
-                } elseif (array_key_exists('Host', $config)) {
-                    $this->SetSummary($config['Host']);
-                } elseif (array_key_exists('Address', $config)) {
-                    $this->SetSummary($config['Address']);
-                } elseif (array_key_exists('Name', $config)) {
-                    $this->SetSummary($config['Name']);
-                }
-                $this->SetSummary('see ' . $IOId);
-            }
-        } else {
-            $this->SetSummary('(none)');
+        if ($IOId == 0) {
+            $this->SetSummary($this->Translate('(none)'));
+            return;
         }
+        if (IPS_GetInstance($IOId)['ModuleInfo']['ModuleID'] == self::SerialPortModuleID) {
+            $this->SetSummary((string) IPS_GetProperty($IOId, 'Port'));
+            return;
+        }
+        $config = json_decode(IPS_GetConfiguration($IOId), true);
+        foreach (['Port', 'Host', 'Address', 'Name'] as $Key) {
+            if (array_key_exists($Key, $config)) {
+                $this->SetSummary((string) $config[$Key]);
+                return;
+            }
+        }
+        $this->SetSummary(sprintf($this->Translate('see #%d'), $IOId));
     }
 
     /**
@@ -808,11 +789,16 @@ class MS35 extends IPSModuleStrict
         $this->InitRun = false;
         $this->Connected = false;
         $this->SetReplyEvent = false;
-        // Wenn der IO Aktiv wurde
-        if ($State == IS_ACTIVE) {
-            $this->DoInit();
-        } else { // und wenn nicht
+        // Schnittstelle des Parent kann sich geändert haben (z.B. anderer COM-Port), Zusammenfassung erneuern.
+        $this->RegisterParent();
+        if ($State != IS_ACTIVE) {
             $this->SetStatus(IS_INACTIVE);
+            return;
+        }
+        try {
+            $this->DoInit();
+        } catch (Exception $exc) {
+            echo $exc->getMessage() . PHP_EOL;
         }
     }
 
@@ -820,12 +806,15 @@ class MS35 extends IPSModuleStrict
      * SendDataToParent
      *
      * @param  string $Data
+     *
+     * @throws Exception Wenn kein aktiver Parent verbunden ist.
+     *
      * @return string
      */
     protected function SendDataToParent(string $Data): string
     {
         if (!$this->HasActiveParent()) {
-            throw new Exception($this->Translate('Instance has no active parent.'), E_USER_NOTICE);
+            throw new Exception($this->Translate('Instance has no active parent.'));
         }
         return parent::SendDataToParent(json_encode(['DataID' => '{79827379-F36E-4ADA-8A95-5F8D1DC92FA9}', 'Buffer' => bin2hex($Data)]));
     }
@@ -833,188 +822,230 @@ class MS35 extends IPSModuleStrict
     //################# PRIVATE
 
     /**
+     * ReportError
+     *
+     * Meldet einen Fehler an den Aufrufer.
+     *
+     * @param Exception $exc Fehler mit bereits übersetzter Meldung.
+     *
+     * @return bool Immer false.
+     */
+    private function ReportError(Exception $exc): bool
+    {
+        echo $exc->getMessage() . PHP_EOL;
+        return false;
+    }
+
+    /**
+     * SendColor
+     *
+     * Setzt eine Farbe und stoppt damit ein laufendes Programm.
+     *
+     * @param int $Color Farbe als 0xRRGGBB.
+     *
+     * @throws Exception Bei Kommunikationsfehlern.
+     *
+     * @return void
+     */
+    private function SendColor(int $Color): void
+    {
+        $Red = ($Color & 0x00ff0000) >> 16;
+        $Green = ($Color & 0x0000ff00) >> 8;
+        $Blue = $Color & 0x000000ff;
+        $this->SendCommand(chr(0x01) . chr(0x00) . chr($Red) . chr($Green) . chr($Blue) . chr(0x00) . chr(0x00));
+        $this->SetValue('Color', $Color);
+        $this->SetValue('STATE', $Color != 0);
+        $this->SetValue('Play', 3);
+        if ($Color != 0) {
+            $this->WriteAttributeInteger(self::AttributeLastColor, $Color);
+        }
+    }
+
+    /**
      * SendCommand
      *
-     * Sendet ein Command an den Controller.
+     * Sendet ein Command an den Controller und wartet auf die Bestätigung.
      *
-     * @param string $Data Der Binäre Command-String
+     * @param string $Data Der Binäre Command-String (7 Byte, ohne CRC).
      *
-     * @return bool True bei erfolg, sonst false.
+     * @throws Exception Wenn der Befehl nicht gesendet oder nicht bestätigt wurde.
+     *
+     * @return void
      */
-    private function SendCommand(string $Data): bool
+    private function SendCommand(string $Data): void
     {
         if ($this->InitRun) {
-            return false;
+            throw new Exception($this->Translate('Send is blocked.'));
         }
-
         if (!$this->Connected) {
-            try {
-                if (!$this->SendInit()) {
-                    return false;
-                }
-            } catch (Exception $exc) {
-                trigger_error($exc->getMessage(), E_USER_NOTICE);
-                return false;
-            }
+            $this->SendInit();
         }
-
-        if ($this->lock('SendCommand')) {
-            try {
-                $this->SendDebug('Send', $Data, 1);
-                $this->SendDataToParent($this->AddCRC16($Data));
-            } catch (Exception $exc) {
-                $this->unlock('SendCommand');
-                trigger_error($exc->getMessage(), $exc->getCode());
-                return false;
+        if (!$this->lock('SendCommand')) {
+            throw new Exception($this->Translate('Send is blocked.'));
+        }
+        try {
+            // Alte Daten verwerfen, damit nur die Antwort auf diesen Befehl ausgewertet wird.
+            $this->Buffer = '';
+            $this->SetReplyEvent = false;
+            // Nach einem Programmbefehl die Pause einhalten, auch wenn der nächste Befehl aus einem anderen Aufruf kommt.
+            $Wait = $this->BusyUntil - microtime(true);
+            if ($Wait > 0) {
+                usleep((int) ($Wait * 1000000));
             }
-
-            if ($this->WaitForResponse(1000)) {    //warte auf Reply
-                $Buffer = $this->Buffer;
-                $this->Buffer = '';
-                if ($Buffer == 'a') {
-                    $this->SendDebug('ACK', '', 1);
-
-                    $this->unlock('SendCommand');
-                    return true;
-                } else {
-                    $this->SendDebug('NACK', '', 1);
-                    $this->Connected = false;
-                    $this->unlock('SendCommand');
-                    trigger_error($this->Translate('Controller send NACK.'), E_USER_NOTICE);
-                    return false;
-                }
-            } else {
-                $this->SendDebug('Timeout', '', 1);
+            $this->SendDebug('Send', $Data, 1);
+            $this->SendDataToParent($this->AddCRC16($Data));
+            if (!$this->WaitForResponse(1000)) {
+                $this->SendDebug('Timeout', '', 0);
                 $this->Connected = false;
-                $this->unlock('SendCommand');
-                trigger_error($this->Translate('Controller do not response.'), E_USER_NOTICE);
-                return false;
+                throw new Exception($this->Translate('Controller does not respond.'));
             }
-
-        } else {
-            $this->SendDebug('Timeout', '', 1);
-
-            trigger_error($this->Translate('Send is blocked.'), E_USER_NOTICE);
-            return false;
+            $Buffer = $this->Buffer;
+            $this->Buffer = '';
+            if ($Buffer != 'a') {
+                $this->SendDebug('NACK', $Buffer, 1);
+                $this->Connected = false;
+                throw new Exception($this->Translate('Controller did not acknowledge the command.'));
+            }
+            $this->SendDebug('ACK', '', 0);
+            if (ord($Data[0]) == 0x0A) {
+                $this->BusyUntil = microtime(true) + self::ProgramCommandDelay;
+            }
+        } finally {
+            $this->unlock('SendCommand');
         }
     }
 
     /**
      * DoInit
      *
-     * Initialisiert den Controller und setzt die Statusvariablen auf einen definierten Wert.
+     * Initialisiert den Controller wie nach Spannungswiederkehr (Licht aus, Geschwindigkeit und Helligkeit normal)
+     * und setzt die Statusvariablen auf diese Werte.
      *
-     * @return bool True bei Erfolg, sonst false.
+     * @throws Exception Bei Kommunikationsfehlern.
+     *
+     * @return void
      */
-    private function DoInit(): bool
+    private function DoInit(): void
     {
         $this->SendDebug('Start Init', 'Instance', 0);
-
-        try {
-            $ret = $this->SendInit();
-        } catch (Exception $exc) {
-            trigger_error($exc->getMessage(), E_USER_NOTICE);
-            return false;
-        }
-        if (!$ret) {
-            return false;
-        }
-
-        $this->SetValue('STATE', true);
-        $data = chr(0x0B) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00);
-        if ($this->SendCommand($data)) {
-            $this->SetValue('Speed', 0);
-        }
-        $data = chr(0x0C) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00);
-        if ($this->SendCommand($data)) {
-            $this->SetValue('Brightness', 1);
-        }
-        $data = chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00);
-        if ($this->SendCommand($data)) {
-            $this->SetValue('Color', 0);
-        }
+        $this->SendInit();
+        $this->SendCommand(chr(0x0B) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+        $this->SetValue('Speed', 0);
+        $this->SendCommand(chr(0x0C) . chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+        $this->SetValue('Brightness', 1);
+        $this->SendCommand(chr(0x01) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00));
+        $this->SetValue('Color', 0);
+        $this->SetValue('STATE', false);
         $this->SetValue('Play', 3);
         $this->SetValue('Program', 1);
         $this->SendDebug('End Init', 'Instance', 0);
-
-        return true;
     }
 
     /**
      * SendInit
      *
-     * Sendet die Initialisierung an den Controller und prüft die Rückmeldung.
+     * Synchronisiert die Schnittstelle zum Controller und prüft dessen Kennung.
+     * Setzt den Instanzstatus auf aktiv bzw. auf Fehler.
      *
-     * @throws Exception Wenn kein aktiver Parent verbunden ist.
+     * @throws Exception Wenn kein aktiver Parent verbunden ist oder der Controller nicht antwortet.
      *
-     * @return bool True bei Erfolg, sonst false.
+     * @return void
      */
-    private function SendInit(): bool
+    private function SendInit(): void
     {
         if ($this->InitRun) {
-            return false;
+            throw new Exception($this->Translate('Send is blocked.'));
         }
         $this->SendDebug('Start Init', 'Controller', 0);
-
         $this->InitRun = true;
-        $InitState = false;
-        for ($i = 0; $i < 9; $i++) {
-            try {
+        $this->Buffer = '';
+        $this->SetReplyEvent = false;
+        try {
+            // Einzelne Sync-Bytes senden, bis der Controller mit 'e' antwortet.
+            // Ein Rahmen hat 9 Byte, die Antwort kommt teils erst nach dem 9. Byte (live beobachtet), daher mehr Versuche.
+            $InitState = false;
+            for ($i = 0; $i < self::SyncRetries; $i++) {
                 $this->SendDebug('Send', chr(0xFD), 1);
                 $this->SendDataToParent(chr(0xFD));
-            } catch (Exception $exc) {
-                $this->InitRun = false;
-                $this->Connected = false;
-                throw $exc;
-            }
-
-            if ($this->WaitForResponse(250)) {    //warte auf Reply
-                $Buffer = $this->Buffer;
-                $this->Buffer = '';
-                if ($Buffer == 'e') {
-                    $this->SendDebug('Receive Sync', '', 1);
-                    $InitState = true;
-                    $i = 9;
-                }
-            }
-
-        }
-        if ($InitState) {
-            $InitState = false;
-
-            try {
-                $this->SendDebug('Send', chr(0xFD) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0xCF) . chr(0x2C), 1);
-                $this->SendDataToParent(chr(0xFD) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0xCF) . chr(0x2C));
-            } catch (Exception $exc) {
-                $this->InitRun = false;
-                $this->Connected = false;
-
-                throw $exc;
-            }
-
-            for ($i = 0; $i < 8; $i++) {
-                if ($this->WaitForResponse(250)) {    //warte auf Reply
+                if ($this->WaitForResponse(250)) {
                     $Buffer = $this->Buffer;
-                    if (strpos($Buffer, 'C_RGB')) {
-                        $this->Buffer = '';
-                        $this->SendDebug('Controller ident', $Buffer, 0);
+                    $this->Buffer = '';
+                    if (str_contains($Buffer, 'e')) {
+                        $this->SendDebug('Receive Sync', '', 0);
                         $InitState = true;
-                        $i = 4;
+                        break;
                     }
                 }
             }
-        }
-
-        if ($InitState) {
-            $this->Connected = true;
+            if ($InitState) {
+                // Kennung abfragen, Antwort z.B. 'a_C_RGB_1' (kommt in mehreren Teilen).
+                $InitState = false;
+                $Data = chr(0xFD) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0x00) . chr(0xCF) . chr(0x2C);
+                $this->SendDebug('Send', $Data, 1);
+                $this->SendDataToParent($Data);
+                for ($i = 0; $i < 8; $i++) {
+                    if ($this->WaitForResponse(250)) {
+                        $Buffer = $this->Buffer;
+                        if (str_contains($Buffer, 'C_RGB')) {
+                            $this->Buffer = '';
+                            $this->SendDebug('Controller ident', $Buffer, 0);
+                            $InitState = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Exception $exc) {
             $this->InitRun = false;
-            $this->SendDebug('End Init', 'Controller', 0);
-            return true;
+            $this->Connected = false;
+            throw $exc;
         }
-        $this->Connected = false;
         $this->InitRun = false;
+        $this->Connected = $InitState;
+        if ($InitState) {
+            $this->SendDebug('End Init', 'Controller', 0);
+            $this->SetStatus(IS_ACTIVE);
+            return;
+        }
         $this->SendDebug('Error Init', 'Controller', 0);
-        throw new Exception($this->Translate('Could not initialize controller.'), E_USER_NOTICE);
+        $this->SetStatus(self::StatusInitFailed);
+        throw new Exception($this->Translate('Could not initialize controller.'));
+    }
+
+    /**
+     * ParseProgramData
+     *
+     * Prüft den JSON-String eines benutzerspezifischen Programmes vollständig.
+     *
+     * @param string $Data JSON-Array mit 1 bis 51 Objekten {"R","G","B","F","H"}, jeweils Integer von 0 bis 255.
+     *
+     * @return array|false Liste der Schritte (Schlüssel R, G, B, F, H) oder false bei ungültigen Daten.
+     */
+    private function ParseProgramData(string $Data): array|false
+    {
+        $PrgData = json_decode($Data, true);
+        if (!is_array($PrgData) || !array_is_list($PrgData)) {
+            return false;
+        }
+        $Count = count($PrgData);
+        if (($Count < 1) || ($Count > 51)) {
+            return false;
+        }
+        $Slots = [];
+        foreach ($PrgData as $Slot) {
+            if (!is_array($Slot)) {
+                return false;
+            }
+            $Values = [];
+            foreach (['R', 'G', 'B', 'F', 'H'] as $Key) {
+                if (!array_key_exists($Key, $Slot) || !is_int($Slot[$Key]) || ($Slot[$Key] < 0) || ($Slot[$Key] > 255)) {
+                    return false;
+                }
+                $Values[$Key] = $Slot[$Key];
+            }
+            $Slots[] = $Values;
+        }
+        return $Slots;
     }
 
     /**
@@ -1039,11 +1070,10 @@ class MS35 extends IPSModuleStrict
                 }
             }
         }
-        $high_byte = ($crc & 0xff00) / 256;
+        $high_byte = ($crc & 0xff00) >> 8;
         $low_byte = $crc & 0x00ff;
 
-        $string = $string . chr($high_byte) . chr($low_byte);
-        return $string;
+        return $string . chr($high_byte) . chr($low_byte);
     }
 
     /**
@@ -1057,14 +1087,15 @@ class MS35 extends IPSModuleStrict
      */
     private function WaitForResponse(int $Timeout): bool
     {
-        for ($i = 0; $i < $Timeout / 5; $i++) {
+        // Nach Zeit statt nach Durchläufen, usleep schläft unter Windows deutlich länger als angegeben.
+        $Deadline = hrtime(true) + $Timeout * 1000000;
+        do {
             if ($this->SetReplyEvent) {
                 $this->SetReplyEvent = false;
                 return true;
-            } else {
-                IPS_Sleep(5);
             }
-        }
+            usleep(5000);
+        } while (hrtime(true) < $Deadline);
         return false;
     }
 }
