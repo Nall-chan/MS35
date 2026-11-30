@@ -3,9 +3,9 @@
     "author": "Michael Tröger",
     "name": "MS35 RGB Library",
     "url": "https://github.com/Nall-chan/MS35",
-    "version": "2.22",
-    "build": 222,
-    "date": 1765710249,
+    "version": "2.23",
+    "build": 223,
+    "date": 1796031295,
     "compatibility": {
         "version": "8.1"
     }
