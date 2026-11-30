@@ -1,0 +1,32 @@
+{
+    "_comment": "Darstellungen aus IPS_GetPresentations (Symcon 9.1 Rust-Edition, übernommen aus Bring/Yeelight, Stand 2026-11). Nur die von MS35 genutzten Darstellungen und Parameter; ein neuer Parameter muss hier erst nach Prüfung eingetragen werden.",
+    "{60AE6B26-B3E2-BDB1-A3A1-BE232940664B}": {
+        "name": "Switch",
+        "variableTypes": [0],
+        "parameters": {}
+    },
+    "{05CC3CC2-A0B2-5837-A4A7-A07EA0B9DDFB}": {
+        "name": "Color",
+        "variableTypes": [1, 3],
+        "parameters": {}
+    },
+    "{52D9E126-D7D2-2CBB-5E62-4CF7BA7C5D82}": {
+        "name": "Enumeration",
+        "variableTypes": [0, 1, 2, 3],
+        "parameters": {
+            "DISPLAY": {"type": "int"},
+            "ICON": {"type": "string"},
+            "LAYOUT": {"type": "int"},
+            "OPTIONS": {
+                "type": "json-list",
+                "entry": {
+                    "Caption": {"type": "string"},
+                    "Color": {"type": "int", "min": -1, "max": 16777215},
+                    "IconActive": {"type": "bool"},
+                    "IconValue": {"type": "string"},
+                    "Value": {"type": "variableType"}
+                }
+            }
+        }
+    }
+}
