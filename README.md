@@ -47,7 +47,7 @@ Der Controller wird über seine serielle Schnittstelle mit TTL-Pegel (5V) angebu
 
 Über den Module Store in Symcon die Library `MS35 RGB Library` bzw. das Modul `MS35` hinzufügen.  
 
-![Module Store](imgs/store.png)  
+![Module Store](imgs/install.png)  
 
 ## 4. Enthaltene Module
 

@@ -69,6 +69,9 @@ Die serielle Verbindung z.B. mit dem Programmierkabel (oder jeder anderen Art ei
 ### Instanz
 
 Die Instanz ist im Dialog `Instanz hinzufügen` unter dem Hersteller `Conrad` als `MS35 RGB-Controller` zu finden.  
+
+![Instanz hinzufügen](../imgs/create.png)  
+
 Als übergeordnete Instanz wird ein Serial Port (oder eine andere serielle Anbindung) benötigt. Beim Serial Port ist nur der COM-Port einzustellen; Baudrate (38400), 8 Datenbits, 1 Stoppbit und keine Parität gibt die MS35-Instanz automatisch vor.  
 
 Die Instanz hat keine eigenen Eigenschaften. Die Konfigurationsseite enthält das Testcenter, mit dem die Funktion sofort geprüft werden kann.  
